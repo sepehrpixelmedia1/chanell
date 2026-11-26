@@ -1,0 +1,7 @@
+[build]
+builder = "DOCKERFILE"
+
+[deploy]
+startCommand = "python runner.py"
+cronSchedule = "*/5 * * * *"
+restartPolicyType = "NEVER"
