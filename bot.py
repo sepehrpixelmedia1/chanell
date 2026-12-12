@@ -234,16 +234,24 @@ def summarize(data, recent):
         raise RuntimeError(provider + " model must be explicitly selected")
     if not api_key:
         raise RuntimeError(provider + " API key is missing")
-    r = SESSION.post(endpoint + "/chat/completions", timeout=65,
-        headers={"Authorization": "Bearer " + api_key},
-        json={"model": model, "messages": [{"role": "system", "content": PROMPT},
-            {"role": "user", "content": json.dumps({"article": data, "recent_events": recent}, ensure_ascii=False)}]})
+    def call(use_model):
+        return SESSION.post(endpoint + "/chat/completions", timeout=65,
+            headers={"Authorization": "Bearer " + api_key},
+            json={"model": use_model, "messages": [{"role": "system", "content": PROMPT},
+                {"role": "user", "content": json.dumps({"article": data, "recent_events": recent}, ensure_ascii=False)}]})
+
+    r = call(model)
+    if r.status_code == 402 and provider == "Numes" and ":free" not in model:
+        # No credits: Numes ":free" routes only to zero-priced endpoints
+        # and is never charged, so retry once on the free variant.
+        LOG.warning("Numes insufficient credits; retrying with %s:free", model)
+        r = call(model + ":free")
     if not r.ok:
         # Include status + a short body snippet so logs show the real cause
         # (bad key, unknown model, quota, ...) instead of just "RuntimeError".
         message = provider + " HTTP %s: %s" % (
             r.status_code, r.text[:300].replace("\n", " "))
-        if r.status_code == 429 or r.status_code >= 500:
+        if r.status_code in (402, 429) or r.status_code >= 500:
             raise TransientError(message)
         raise RuntimeError(message)
     raw = r.json()["choices"][0]["message"]["content"].strip()
