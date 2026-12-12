@@ -215,13 +215,13 @@ def ai_provider():
     """Numes (https://numes.ai) when NUMES_API_KEY is set, else CoArena.
 
     Both speak OpenAI Chat Completions. Numes model IDs are canonical
-    author/model, e.g. openai/gpt-6-luna.
+    author/model, e.g. deepseek/deepseek-v4.1-flash:free.
     """
     if os.getenv("NUMES_API_KEY"):
         return ("Numes",
                 os.getenv("NUMES_BASE_URL", "https://api.numes.ai/api/v1").rstrip("/"),
                 os.environ["NUMES_API_KEY"],
-                os.getenv("NUMES_MODEL", "openai/gpt-6-luna").strip())
+                os.getenv("NUMES_MODEL", "deepseek/deepseek-v4.1-flash:free").strip())
     return ("Coarena",
             os.getenv("COARENA_BASE_URL", "https://coarena.ai/api/v1").rstrip("/"),
             os.getenv("COARENA_API_KEY", ""),
