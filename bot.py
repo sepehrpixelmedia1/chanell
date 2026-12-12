@@ -211,19 +211,37 @@ paragraphs: آرایه دقیقاً دو رشته فارسی، هر رشته ح�
 """
 
 
+def ai_provider():
+    """Numes (https://numes.ai) when NUMES_API_KEY is set, else CoArena.
+
+    Both speak OpenAI Chat Completions. Numes model IDs are canonical
+    author/model, e.g. openai/gpt-6-luna.
+    """
+    if os.getenv("NUMES_API_KEY"):
+        return ("Numes",
+                os.getenv("NUMES_BASE_URL", "https://api.numes.ai/api/v1").rstrip("/"),
+                os.environ["NUMES_API_KEY"],
+                os.getenv("NUMES_MODEL", "openai/gpt-6-luna").strip())
+    return ("Coarena",
+            os.getenv("COARENA_BASE_URL", "https://coarena.ai/api/v1").rstrip("/"),
+            os.getenv("COARENA_API_KEY", ""),
+            os.getenv("COARENA_MODEL", "").strip())
+
+
 def summarize(data, recent):
-    model = os.getenv("COARENA_MODEL", "").strip()
+    provider, endpoint, api_key, model = ai_provider()
     if not model:
-        raise RuntimeError("COARENA_MODEL must be explicitly selected from your account's allowed models")
-    endpoint = os.getenv("COARENA_BASE_URL", "https://coarena.ai/api/v1").rstrip("/")
+        raise RuntimeError(provider + " model must be explicitly selected")
+    if not api_key:
+        raise RuntimeError(provider + " API key is missing")
     r = SESSION.post(endpoint + "/chat/completions", timeout=65,
-        headers={"Authorization": "Bearer " + os.environ["COARENA_API_KEY"]},
+        headers={"Authorization": "Bearer " + api_key},
         json={"model": model, "messages": [{"role": "system", "content": PROMPT},
             {"role": "user", "content": json.dumps({"article": data, "recent_events": recent}, ensure_ascii=False)}]})
     if not r.ok:
         # Include status + a short body snippet so logs show the real cause
         # (bad key, unknown model, quota, ...) instead of just "RuntimeError".
-        message = "Coarena HTTP %s: %s" % (
+        message = provider + " HTTP %s: %s" % (
             r.status_code, r.text[:300].replace("\n", " "))
         if r.status_code == 429 or r.status_code >= 500:
             raise TransientError(message)
@@ -411,7 +429,9 @@ def main():
     parser.add_argument("--list-models", action="store_true")
     args = parser.parse_args()
     if args.list_models:
-        r = SESSION.get(os.getenv("COARENA_BASE_URL", "https://coarena.ai/api/v1").rstrip("/")+"/models", timeout=30)
+        _provider, endpoint, api_key, _model = ai_provider()
+        r = SESSION.get(endpoint + "/models", timeout=30,
+                        headers={"Authorization": "Bearer " + api_key} if api_key else {})
         r.raise_for_status()
         print(json.dumps(r.json(), ensure_ascii=False, indent=2))
         return
@@ -431,16 +451,19 @@ def main():
                 for r in db.execute("SELECT url,status,error FROM articles WHERE status IN ('uncertain','sending','retry')"):
                     print(dict(r))
                 return
-            for key in ("COARENA_API_KEY", "COARENA_MODEL") + (() if args.dry_run else ("TELEGRAM_BOT_TOKEN",)):
-                if not os.getenv(key):
-                    raise RuntimeError("Missing required variable: " + key)
+            if not os.getenv("NUMES_API_KEY") and not os.getenv("COARENA_API_KEY"):
+                raise RuntimeError("Missing required variable: NUMES_API_KEY or COARENA_API_KEY")
+            if not os.getenv("NUMES_API_KEY") and not os.getenv("COARENA_MODEL"):
+                raise RuntimeError("Missing required variable: COARENA_MODEL")
+            if not args.dry_run and not os.getenv("TELEGRAM_BOT_TOKEN"):
+                raise RuntimeError("Missing required variable: TELEGRAM_BOT_TOKEN")
             # A prior crash after a send cannot be auto-retried safely.
             db.execute("UPDATE articles SET status='uncertain' WHERE status='sending'")
             db.commit()
-            LOG.info("config dry_run=%s model=%s endpoint=%s channel=%s",
+            _provider, _endpoint, _key, _model = ai_provider()
+            LOG.info("config dry_run=%s provider=%s model=%s endpoint=%s channel=%s",
                      args.dry_run or os.getenv("DRY_RUN", "true").lower() != "false",
-                     os.getenv("COARENA_MODEL", ""),
-                     os.getenv("COARENA_BASE_URL", "https://coarena.ai/api/v1"),
+                     _provider, _model, _endpoint,
                      os.getenv("TELEGRAM_CHANNEL", "@pixelmediair"))
             DEADLINE = time.monotonic() + 240
             run(db, args.dry_run or os.getenv("DRY_RUN", "true").lower() != "false")
