@@ -241,6 +241,14 @@ def summarize(data, recent):
                 {"role": "user", "content": json.dumps({"article": data, "recent_events": recent}, ensure_ascii=False)}]})
 
     r = call(model)
+    # Free endpoints get overloaded (429 provider capacity exhausted):
+    # wait and retry a few times inside this run before pausing.
+    for wait in (20, 40, 60):
+        if r.status_code != 429:
+            break
+        LOG.warning("%s capacity exhausted; retrying in %ss", provider, wait)
+        time.sleep(wait)
+        r = call(model)
     if r.status_code == 402 and provider == "Numes" and ":free" not in model:
         # No credits: Numes ":free" routes only to zero-priced endpoints
         # and is never charged, so retry once on the free variant.
