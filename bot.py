@@ -223,9 +223,11 @@ def summarize(data, recent):
     if not r.ok:
         # Include status + a short body snippet so logs show the real cause
         # (bad key, unknown model, quota, ...) instead of just "RuntimeError".
-        raise RuntimeError(
-            "Coarena HTTP %s: %s" % (r.status_code, r.text[:300].replace("\n", " "))
-        )
+        message = "Coarena HTTP %s: %s" % (
+            r.status_code, r.text[:300].replace("\n", " "))
+        if r.status_code == 429 or r.status_code >= 500:
+            raise TransientError(message)
+        raise RuntimeError(message)
     raw = r.json()["choices"][0]["message"]["content"].strip()
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
     obj = json.loads(raw)
@@ -267,6 +269,14 @@ def render(obj):
     p1, p2 = map(html.escape, obj["paragraphs"])
     # Fixed requested footer, independent of channel config.
     return f"<b>🟦 {title}</b>\n\n{p1}\n\n{p2}\n\n<b>🆔️ @pixelmediair</b>"
+
+
+class TransientError(RuntimeError):
+    """Upstream temporarily unavailable (maintenance/rate-limit/5xx).
+
+    These must not burn an article's retry attempts: CoArena maintenance
+    mode (HTTP 503) otherwise permanently failed every queued article.
+    """
 
 
 class Rejected(Exception):
@@ -326,7 +336,7 @@ def run(db, dry=False):
     for row in rows:
         if DEADLINE and time.monotonic() > DEADLINE - 70:
             break
-        status, error = "retry", None
+        status, error, transient = "retry", None, False
         try:
             data = article(row["url"])
             pub = data["published"] or row["published"]
@@ -365,13 +375,21 @@ def run(db, dry=False):
             else:
                 status = "sent"
                 db.execute("UPDATE articles SET message_id=? WHERE url=?", (mid, row["url"]))
+        except TransientError as exc:
+            # Upstream maintenance/rate-limit: keep the article queued
+            # without burning an attempt, and stop this run so the whole
+            # queue is not churned against a down service.
+            transient = True
+            error = "%s: %s" % (type(exc).__name__, exc)
+            LOG.warning("upstream unavailable, pausing run url=%s error=%s",
+                        row["url"], error)
         except Exception as exc:
             # Log the message too: type alone ("RuntimeError") hid the cause
             # for 1446 failed attempts in production logs.
             error = "%s: %s" % (type(exc).__name__, exc)
             LOG.warning("article processing failed url=%s error=%s", row["url"], error)
         finally:
-            new_attempts = row["attempts"] + (0 if dry else 1)
+            new_attempts = row["attempts"] + (0 if dry or transient else 1)
             if status == "retry" and not dry and new_attempts >= 5:
                 status = "failed"
                 LOG.warning("article giving up after %d attempts url=%s error=%s",
@@ -380,6 +398,8 @@ def run(db, dry=False):
                        (status, error, new_attempts, time.time(), row["url"]))
             db.commit()
             LOG.info("article url=%s status=%s", row["url"], status)
+        if transient:
+            break
 
 
 def main():
