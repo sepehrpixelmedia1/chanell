@@ -221,7 +221,11 @@ def summarize(data, recent):
         json={"model": model, "messages": [{"role": "system", "content": PROMPT},
             {"role": "user", "content": json.dumps({"article": data, "recent_events": recent}, ensure_ascii=False)}]})
     if not r.ok:
-        raise RuntimeError("Coarena HTTP " + str(r.status_code))
+        # Include status + a short body snippet so logs show the real cause
+        # (bad key, unknown model, quota, ...) instead of just "RuntimeError".
+        raise RuntimeError(
+            "Coarena HTTP %s: %s" % (r.status_code, r.text[:300].replace("\n", " "))
+        )
     raw = r.json()["choices"][0]["message"]["content"].strip()
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
     obj = json.loads(raw)
@@ -362,11 +366,18 @@ def run(db, dry=False):
                 status = "sent"
                 db.execute("UPDATE articles SET message_id=? WHERE url=?", (mid, row["url"]))
         except Exception as exc:
-            error = type(exc).__name__
+            # Log the message too: type alone ("RuntimeError") hid the cause
+            # for 1446 failed attempts in production logs.
+            error = "%s: %s" % (type(exc).__name__, exc)
             LOG.warning("article processing failed url=%s error=%s", row["url"], error)
         finally:
-            db.execute("UPDATE articles SET status=?,error=?,attempts=attempts+?,updated=? WHERE url=?",
-                       (status, error, 0 if dry else 1, time.time(), row["url"]))
+            new_attempts = row["attempts"] + (0 if dry else 1)
+            if status == "retry" and not dry and new_attempts >= 5:
+                status = "failed"
+                LOG.warning("article giving up after %d attempts url=%s error=%s",
+                            new_attempts, row["url"], error)
+            db.execute("UPDATE articles SET status=?,error=?,attempts=?,updated=? WHERE url=?",
+                       (status, error, new_attempts, time.time(), row["url"]))
             db.commit()
             LOG.info("article url=%s status=%s", row["url"], status)
 
@@ -406,6 +417,11 @@ def main():
             # A prior crash after a send cannot be auto-retried safely.
             db.execute("UPDATE articles SET status='uncertain' WHERE status='sending'")
             db.commit()
+            LOG.info("config dry_run=%s model=%s endpoint=%s channel=%s",
+                     args.dry_run or os.getenv("DRY_RUN", "true").lower() != "false",
+                     os.getenv("COARENA_MODEL", ""),
+                     os.getenv("COARENA_BASE_URL", "https://coarena.ai/api/v1"),
+                     os.getenv("TELEGRAM_CHANNEL", "@pixelmediair"))
             DEADLINE = time.monotonic() + 240
             run(db, args.dry_run or os.getenv("DRY_RUN", "true").lower() != "false")
         finally:
