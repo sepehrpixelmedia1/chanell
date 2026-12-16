@@ -12,6 +12,7 @@ import time
 import unicodedata
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -22,7 +23,16 @@ from bs4 import BeautifulSoup
 
 LOG = logging.getLogger("pixelmedia")
 SOURCES = {"moonmedia": "https://moonmedia.ir/", "gamefa": "https://gamefa.com/",
-           "zoomg": "https://www.zoomg.ir/", "vigiato": "https://vigiato.net/"}
+           "zoomg": "https://www.zoomg.ir/", "vigiato": "https://vigiato.net/",
+           "eurogamer": "https://www.eurogamer.net/",
+           "gamesradar": "https://www.gamesradar.com/"}
+# Foreign sources use their news-only RSS feeds directly; the AI prompt
+# already writes the summary in Persian, so they arrive translated and
+# usually ahead of the Persian sites. Dedup against recent events stops
+# the same story posting twice when a Persian site covers it later.
+FEEDS = {"eurogamer": "https://www.eurogamer.net/feed/news",
+         "gamesradar": "https://www.gamesradar.com/feeds/articletype/news/"}
+FOREIGN_SOURCES = set(FEEDS)
 SESSION = requests.Session()
 SESSION.headers["User-Agent"] = "PixelMediaNewsBot/1.0 (+public gaming-news summaries)"
 ROBOTS = {}
@@ -122,12 +132,13 @@ def feed_items(text, base):
 
 
 def discover(name, base):
-    page = BeautifulSoup(get(base).text, "html.parser")
-    override = os.getenv(name.upper() + "_FEED_URL")
+    override = os.getenv(name.upper() + "_FEED_URL") or FEEDS.get(name)
     feeds = [override] if override else []
-    feeds += [urljoin(base, x.get("href", "")) for x in page.select('link[rel="alternate"]')
-              if "xml" in x.get("type", "") or "rss" in x.get("type", "")]
-    feeds += [urljoin(base, "feed/"), urljoin(base, "rss")]
+    if not feeds:
+        page = BeautifulSoup(get(base).text, "html.parser")
+        feeds += [urljoin(base, x.get("href", "")) for x in page.select('link[rel="alternate"]')
+                  if "xml" in x.get("type", "") or "rss" in x.get("type", "")]
+        feeds += [urljoin(base, "feed/"), urljoin(base, "rss")]
     for feed in dict.fromkeys(feeds):
         try:
             rows = feed_items(get(feed).text, base)
@@ -137,6 +148,7 @@ def discover(name, base):
         except Exception as exc:
             LOG.info("feed unavailable source=%s reason=%s", name, type(exc).__name__)
     # HTML fallback is conservative: publication date will be required before sending.
+    page = BeautifulSoup(get(base).text, "html.parser")
     rows = {}
     for a in page.select("article a[href], h2 a[href], h3 a[href]"):
         url = canonical(urljoin(base, a["href"]))
@@ -204,6 +216,8 @@ PROMPT = """شما دبیر اخبار بازی هستید. ورودی JSON شا
 خروجی فقط JSON معتبر با کلیدهای زیر باشد:
 is_gaming_news: boolean
 same_as_url: null یا URL یکی از رویدادهای قبلی، فقط اگر همان اتفاق است؛ خبر تازه یا تغییر مهم را تکراری ندان.
+is_update: boolean؛ فقط وقتی true باشد که same_as_url دارد و اطلاعات تازه و مهمی به همان خبر اضافه شده که ارزش ویرایش پست قبلی را دارد. در این حالت title و paragraphs باید نسخه کامل و به‌روز خبر باشند، نه فقط بخش تازه. اگر تکرار ساده است is_update=false باشد.
+متن خبر ممکن است انگلیسی باشد؛ خروجی همیشه فارسی است.
 event_key: شناسه کوتاه انگلیسی شامل موضوع، اتفاق، تاریخ یا نسخه و اعداد مهم برای تشخیص رویداد یکسان
 title: تیتر فارسی بدون ایموجی و HTML، حداکثر ۹۰ کاراکتر و حداکثر دو جمله
 paragraphs: آرایه دقیقاً دو رشته فارسی، هر رشته حداکثر ۳۰۰ کاراکتر، بدون لینک، نام رسانه، هشتگ یا ایموجی
@@ -269,9 +283,14 @@ def summarize(data, recent):
         raise ValueError("invalid news classifier")
     if not obj["is_gaming_news"]:
         return obj
+    if type(obj.get("is_update", False)) is not bool:
+        raise ValueError("invalid update flag")
+    obj.setdefault("is_update", False)
     if obj.get("same_as_url"):
         if obj["same_as_url"] not in {x["url"] for x in recent}:
             raise ValueError("invalid duplicate reference")
+        if obj["is_update"]:
+            validate_content(obj)
         return obj
     if not isinstance(obj.get("event_key"), str) or not obj["event_key"].strip():
         raise ValueError("missing event_key")
@@ -297,12 +316,13 @@ def validate_content(obj):
         raise ValueError("paragraph length outside limits")
 
 
-def render(obj):
+def render(obj, updated=False):
     validate_content(obj)
     title = html.escape(obj["title"])
     p1, p2 = map(html.escape, obj["paragraphs"])
+    prefix = "🔄 به‌روزرسانی: " if updated else ""
     # Fixed requested footer, independent of channel config.
-    return f"<b>🟦 {title}</b>\n\n{p1}\n\n{p2}\n\n<b>🆔️ @pixelmediair</b>"
+    return f"<b>🟦 {prefix}{title}</b>\n\n{p1}\n\n{p2}\n\n<b>🆔️ @pixelmediair</b>"
 
 
 class TransientError(RuntimeError):
@@ -346,6 +366,74 @@ def publish(text, image):
                     link_preview_options={"is_disabled": True}))["message_id"]
 
 
+def edit_publish(message_id, text):
+    """Edit an earlier channel post in place (photo caption or plain text)."""
+    payload = {"chat_id": os.getenv("TELEGRAM_CHANNEL", "@pixelmediair"),
+               "message_id": message_id, "parse_mode": "HTML"}
+    try:
+        telegram("editMessageCaption", dict(payload, caption=text))
+        return
+    except Rejected as exc:
+        if "not modified" in exc.description.lower():
+            return
+        if not any(s in exc.description.lower() for s in
+                   ("caption", "no caption", "message is not")):
+            raise
+    try:
+        telegram("editMessageText", dict(payload, text=text,
+                    link_preview_options={"is_disabled": True}))
+    except Rejected as exc:
+        if "not modified" not in exc.description.lower():
+            raise
+
+
+def nightly_digest(db, dry=False):
+    """At 22:00 Tehran, post the day's five latest sent headlines once."""
+    now = datetime.now(ZoneInfo("Asia/Tehran"))
+    if now.hour < 22:
+        return
+    today = now.date().isoformat()
+    row = db.execute("SELECT v FROM meta WHERE k='digest_date'").fetchone()
+    if row and row[0] in (today, "sending:" + today):
+        return
+    day_start = datetime(now.year, now.month, now.day,
+                         tzinfo=ZoneInfo("Asia/Tehran")).timestamp()
+    rows = db.execute(
+        "SELECT summary,message_id FROM articles WHERE status='sent' "
+        "AND message_id IS NOT NULL AND summary IS NOT NULL AND updated>=? "
+        "ORDER BY updated DESC LIMIT 5", (day_start,)).fetchall()
+    if len(rows) < 3:
+        return
+    channel = os.getenv("TELEGRAM_CHANNEL", "@pixelmediair")
+    lines = ["<b>🌙 خلاصه خبرهای امروز</b>", ""]
+    for i, r in enumerate(reversed(rows), 1):
+        try:
+            title = json.loads(r["summary"])["title"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        title = html.escape(str(title))
+        if channel.startswith("@"):
+            lines.append(f'{i}. <a href="https://t.me/{channel[1:]}/{r["message_id"]}">{title}</a>')
+        else:
+            lines.append(f"{i}. {title}")
+    if len(lines) < 5:
+        return
+    lines += ["", "<b>🆔️ @pixelmediair</b>"]
+    text = "\n".join(lines)
+    if dry:
+        LOG.info("DRY RUN digest=%s", text)
+        return
+    # Mark before sending so an uncertain outcome never double-posts.
+    db.execute("INSERT OR REPLACE INTO meta VALUES('digest_date',?)",
+               ("sending:" + today,))
+    db.commit()
+    telegram("sendMessage", {"chat_id": channel, "parse_mode": "HTML",
+             "text": text, "link_preview_options": {"is_disabled": True}})
+    db.execute("INSERT OR REPLACE INTO meta VALUES('digest_date',?)", (today,))
+    db.commit()
+    LOG.info("nightly digest sent date=%s items=%d", today, len(rows))
+
+
 def run(db, dry=False):
     started = float(db.execute("SELECT v FROM meta WHERE k='started'").fetchone()[0])
     for name, base in SOURCES.items():
@@ -366,10 +454,21 @@ def run(db, dry=False):
         except Exception as exc:
             LOG.warning("discovery failed source=%s error=%s", name, type(exc).__name__)
     limit = int(os.getenv("MAX_ARTICLES_PER_RUN", "6"))
-    rows = db.execute("SELECT * FROM articles WHERE status IN ('pending','retry') AND attempts<5 ORDER BY COALESCE(published,created) LIMIT ?", (limit,)).fetchall()
+    # Foreign feeds publish far more than the Persian sites; cap them per
+    # run so they cannot flood the channel or starve the Persian queue.
+    foreign_limit = int(os.getenv("MAX_FOREIGN_PER_RUN", "2"))
+    rows = db.execute("SELECT * FROM articles WHERE status IN ('pending','retry') AND attempts<5 ORDER BY COALESCE(published,created) LIMIT ?", (limit * 4,)).fetchall()
+    processed = foreign_processed = 0
     for row in rows:
+        if processed >= limit:
+            break
+        if row["source"] in FOREIGN_SOURCES and foreign_processed >= foreign_limit:
+            continue
         if DEADLINE and time.monotonic() > DEADLINE - 70:
             break
+        processed += 1
+        if row["source"] in FOREIGN_SOURCES:
+            foreign_processed += 1
         status, error, transient = "retry", None, False
         try:
             data = article(row["url"])
@@ -378,17 +477,46 @@ def run(db, dry=False):
                 # Unknown dates aren't safe to publish under 'only after activation'.
                 status = "undated"
                 continue
-            if pub < started:
+            if pub < started or pub < time.time() - 48 * 3600:
                 status = "old"
                 continue
-            recent_rows = db.execute("SELECT url,title,event_key,summary FROM articles WHERE status IN ('sent','sending','uncertain') AND updated>? ORDER BY updated DESC LIMIT 60", (time.time()-14*86400,)).fetchall()
+            recent_rows = db.execute("SELECT url,title,event_key,summary,message_id FROM articles WHERE status IN ('sent','sending','uncertain') AND updated>? ORDER BY updated DESC LIMIT 60", (time.time()-14*86400,)).fetchall()
             recent = [dict(x) for x in recent_rows]
             obj = summarize(data, recent)
             if not obj["is_gaming_news"]:
                 status = "filtered"
                 continue
-            if obj.get("same_as_url") or any(norm(obj["event_key"]) == norm(x["event_key"] or "") for x in recent):
+            previous = next((x for x in recent
+                             if x["url"] == obj.get("same_as_url")), None)
+            if obj.get("same_as_url") and not obj.get("is_update"):
                 status = "duplicate"
+                continue
+            if not obj.get("same_as_url") and any(
+                    norm(obj["event_key"]) == norm(x["event_key"] or "")
+                    for x in recent):
+                status = "duplicate"
+                continue
+            if obj.get("is_update") and previous and previous.get("message_id"):
+                # Important new info on an already-posted story: edit the
+                # original post instead of publishing a second one.
+                text = render(obj, updated=True)
+                if dry:
+                    LOG.info("DRY RUN update url=%s message_id=%s post=%s",
+                             row["url"], previous["message_id"], text)
+                    status = row["status"]
+                    continue
+                try:
+                    edit_publish(previous["message_id"], text)
+                except Rejected as exc:
+                    status = "retry"
+                    error = "Telegram edit rejected: " + str(exc.code)
+                    continue
+                db.execute("UPDATE articles SET summary=?,event_key=?,updated=? WHERE url=?",
+                           (json.dumps(obj, ensure_ascii=False),
+                            obj["event_key"], time.time(), previous["url"]))
+                db.execute("UPDATE articles SET message_id=? WHERE url=?",
+                           (previous["message_id"], row["url"]))
+                status = "updated"
                 continue
             text = render(obj)
             if dry:
@@ -434,6 +562,10 @@ def run(db, dry=False):
             LOG.info("article url=%s status=%s", row["url"], status)
         if transient:
             break
+    try:
+        nightly_digest(db, dry=dry)
+    except Exception as exc:
+        LOG.warning("nightly digest failed error=%s", type(exc).__name__)
 
 
 def main():
