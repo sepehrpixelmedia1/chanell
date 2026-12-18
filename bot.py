@@ -11,8 +11,11 @@ import sqlite3
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, timezone
+
+# Iran has no DST; a fixed offset avoids depending on tzdata, which slim
+# container images often lack (that silently broke the nightly digest).
+TEHRAN = timezone(timedelta(hours=3, minutes=30))
 from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -322,7 +325,8 @@ def render(obj, updated=False):
     p1, p2 = map(html.escape, obj["paragraphs"])
     prefix = "🔄 به‌روزرسانی: " if updated else ""
     # Fixed requested footer, independent of channel config.
-    return f"<b>🟦 {prefix}{title}</b>\n\n{p1}\n\n{p2}\n\n<b>🆔️ @pixelmediair</b>"
+    return (f"<b>🟦 {prefix}{title}</b>\n\n{p1}\n\n"
+            f"<blockquote>{p2}</blockquote>\n\n<b>🆔️ @pixelmediair</b>")
 
 
 class TransientError(RuntimeError):
@@ -389,7 +393,7 @@ def edit_publish(message_id, text):
 
 def nightly_digest(db, dry=False):
     """At 22:00 Tehran, post the day's five latest sent headlines once."""
-    now = datetime.now(ZoneInfo("Asia/Tehran"))
+    now = datetime.now(TEHRAN)
     if now.hour < 22:
         return
     today = now.date().isoformat()
@@ -397,7 +401,7 @@ def nightly_digest(db, dry=False):
     if row and row[0] in (today, "sending:" + today):
         return
     day_start = datetime(now.year, now.month, now.day,
-                         tzinfo=ZoneInfo("Asia/Tehran")).timestamp()
+                         tzinfo=TEHRAN).timestamp()
     rows = db.execute(
         "SELECT summary,message_id FROM articles WHERE status='sent' "
         "AND message_id IS NOT NULL AND summary IS NOT NULL AND updated>=? "
@@ -405,7 +409,7 @@ def nightly_digest(db, dry=False):
     if len(rows) < 3:
         return
     channel = os.getenv("TELEGRAM_CHANNEL", "@pixelmediair")
-    lines = ["<b>🌙 خلاصه خبرهای امروز</b>", ""]
+    lines = ["<b>🌙 خلاصه خبرهای امروز</b>", "", "<blockquote expandable>"]
     for i, r in enumerate(reversed(rows), 1):
         try:
             title = json.loads(r["summary"])["title"]
@@ -418,7 +422,7 @@ def nightly_digest(db, dry=False):
             lines.append(f"{i}. {title}")
     if len(lines) < 5:
         return
-    lines += ["", "<b>🆔️ @pixelmediair</b>"]
+    lines += ["</blockquote>", "", "<b>🆔️ @pixelmediair</b>"]
     text = "\n".join(lines)
     if dry:
         LOG.info("DRY RUN digest=%s", text)
