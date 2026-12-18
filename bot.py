@@ -325,8 +325,7 @@ def render(obj, updated=False):
     p1, p2 = map(html.escape, obj["paragraphs"])
     prefix = "🔄 به‌روزرسانی: " if updated else ""
     # Fixed requested footer, independent of channel config.
-    return (f"<b>🟦 {prefix}{title}</b>\n\n{p1}\n\n"
-            f"<blockquote>{p2}</blockquote>\n\n<b>🆔️ @pixelmediair</b>")
+    return f"<b>🟦 {prefix}{title}</b>\n\n{p1}\n\n{p2}\n\n<b>🆔️ @pixelmediair</b>"
 
 
 class TransientError(RuntimeError):
@@ -409,7 +408,7 @@ def nightly_digest(db, dry=False):
     if len(rows) < 3:
         return
     channel = os.getenv("TELEGRAM_CHANNEL", "@pixelmediair")
-    lines = ["<b>🌙 خلاصه خبرهای امروز</b>", "", "<blockquote expandable>"]
+    lines = ["<b>🌙 خلاصه خبرهای امروز</b>", ""]
     for i, r in enumerate(reversed(rows), 1):
         try:
             title = json.loads(r["summary"])["title"]
@@ -422,7 +421,7 @@ def nightly_digest(db, dry=False):
             lines.append(f"{i}. {title}")
     if len(lines) < 5:
         return
-    lines += ["</blockquote>", "", "<b>🆔️ @pixelmediair</b>"]
+    lines += ["", "<b>🆔️ @pixelmediair</b>"]
     text = "\n".join(lines)
     if dry:
         LOG.info("DRY RUN digest=%s", text)
